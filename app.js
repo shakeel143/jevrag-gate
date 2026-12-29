@@ -1,4 +1,4 @@
-/* JevRAG Gate — 2-Phase RAG Experimentation Studio with Custom Embedding Index & Prompt Editor
+/* JevRAG Gate — 2-Phase RAG Experimentation Studio with BM25 & Prompt Editor
    Developed by Shakeel Ahmed Sanjrani */
 (() => {
 const { useState } = React;
@@ -6,26 +6,9 @@ const h = htm.bind(React.createElement);
 const PROXY = "https://square-dawn-54f7.shakeelahmedsanjrani.workers.dev/";
 const LINKS = { hf: "https://huggingface.co/shakeel143", gh: "https://github.com/shakeel143", mail: "mailto:shakeelsanjrani143@gmail.com" };
 
-const store = {
-  get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
-  del: (k) => { try { localStorage.removeItem(k); } catch {} }
-};
-const cleanKey = (k) => (k || "").replace(/^bearer\s+/i, "").replace(/["'\s]/g, "");
-
-const parseJevVal = (a, fb, criteriaList) => {
-  if (!a) return fb;
-  if (a.score !== undefined) {
-    if (typeof a.score === "number") {
-      const idx = Math.min(criteriaList ? criteriaList.length - 1 : 2, Math.max(0, Math.round(a.score)));
-      if (criteriaList && criteriaList[idx]) return criteriaList[idx].toLowerCase().replace(/\s+/g, "_");
-    }
-    return String(a.score).toLowerCase().replace(/\s+/g, "_");
-  }
-  const v = a.choice !== undefined ? a.choice : (a.noul !== undefined ? a.noul : a);
-  if (typeof v === "object" && v) return String(v.choice || v.label || fb).toLowerCase().replace(/\s+/g, "_");
-  return String(v).toLowerCase().replace(/\s+/g, "_");
-};
+const {chunkDocuments,retrieveRelevantChunks,calculateDecision}=JevCore;
+try { localStorage.removeItem("jevrag_key"); } catch {}
+const cleanKey=k=>k.trim().replace(/^bearer +/i,"");
 
 // Default Prompt Template
 const DEFAULT_PROMPT_TEMPLATE = `You are a factual AI assistant. Answer the user's question strictly using the retrieved context below.
@@ -45,8 +28,8 @@ Answer:`;
 // Sample Knowledge Document for 1-Click Demo
 const SAMPLE_DOCS = [
   {
-    name: "QUEST_University_Policy_2024.txt",
-    text: `QUAID-E-AWAM UNIVERSITY OF ENGINEERING, SCIENCE & TECHNOLOGY (QUEST) ADMISSION POLICY:
+    name: "Fictional_Admissions_2024.txt",
+    text: `EXAMPLE UNIVERSITY (FICTIONAL) ADMISSION POLICY:
 1. Eligibility: Applicants must have completed intermediate education (Pre-Engineering / Computer Science) with a minimum of 60% aggregate marks by June 2024.
 2. Deadline: The university admission portal strictly closes on 30 November 2024 at 23:59 PST. Late submissions with fee fines are strictly rejected.
 3. Scholarship: All open-merit students ranking in the top 10 receive a 50% tuition waiver for the first 2 semesters.
@@ -54,36 +37,6 @@ const SAMPLE_DOCS = [
 5. Refund Policy: Tuition fees are 100% refundable if admission is withdrawn within the first week of orientation.`
   }
 ];
-
-function chunkDocuments(docs) {
-  const chunks = [];
-  docs.forEach((doc) => {
-    const rawParagraphs = doc.text.split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p.length > 20);
-    rawParagraphs.forEach((p, idx) => {
-      chunks.push({
-        id: `${doc.name}-chunk-${idx + 1}`,
-        source: doc.name,
-        text: p,
-        words: p.toLowerCase().split(/\W+/).filter((w) => w.length > 2)
-      });
-    });
-  });
-  return chunks;
-}
-
-function retrieveRelevantChunks(chunks, query, topK = 2) {
-  if (!chunks.length) return [];
-  const qWords = query.toLowerCase().split(/\W+/).filter((w) => w.length > 2);
-  const scored = chunks.map((c) => {
-    let score = 0;
-    qWords.forEach((w) => {
-      if (c.words.includes(w)) score += 2;
-      else if (c.text.toLowerCase().includes(w)) score += 1;
-    });
-    return { ...c, score };
-  });
-  return scored.sort((a, b) => b.score - a.score).slice(0, topK);
-}
 
 // 1. Call Generator LLM via OpenRouter
 async function callLLM(apiKey, modelId, prompt) {
@@ -103,25 +56,27 @@ async function callLLM(apiKey, modelId, prompt) {
     })
   });
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Generator LLM failed: ${err}`);
+    throw new Error("Generator returned HTTP "+res.status);
+
   }
   const json = await res.json();
-  return json.choices?.[0]?.message?.content || "No response generated.";
+  const answer=json.choices?.[0]?.message?.content;
+  if(typeof answer!=="string"||!answer.trim()||answer.length>4000) throw new Error("Empty or oversized answer. Try a shorter response.");
+  return answer;
 }
 
 // 2. Intercept & Verify via Jev SystemOne
 async function callJevGate(provider, apiKey, context, answer) {
   const q = {
     is_grounded: {
-      type: "noul",
+      type: "choice",
       instructions: "Is every factual claim in the generated answer supported by the retrieved context?",
-      criteria: { true: "All statements backed by context.", false: "Contains ungrounded or external claims." }
+      criteria: { supported: "All statements backed by context.", unsupported: "Contains ungrounded or external claims." }
     },
     hallucination_severity: {
-      type: "score",
+      type: "choice",
       instructions: "Severity of hallucination or drift from source context.",
-      criteria: ["Grounded", "Mild Extrapolation", "Pure Fabrication"]
+      criteria: {grounded:"All claims supported", mild_extrapolation:"Adds unsupported detail", pure_fabrication:"Fabricated answer"}
     },
     faithfulness: {
       type: "choice",
@@ -164,86 +119,46 @@ async function callJevGate(provider, apiKey, context, answer) {
   return raw.answers || raw.choices?.[0]?.answers || {};
 }
 
-function calculateDecision(ans) {
-  const isGrounded = parseJevVal(ans.is_grounded, "false") === "true";
-  const faith = parseJevVal(ans.faithfulness, "unverified");
-  const action = parseJevVal(ans.gate_action, "flag_warning");
-  const sev = parseJevVal(ans.hallucination_severity, "grounded", ["Grounded", "Mild Extrapolation", "Pure Fabrication"]);
-
-  // 1. CLEAR PASS: Must be fully faithful AND zero drift
-  if (faith === "fully_faithful" && sev === "grounded") {
-    return { scorePct: 98, label: "GROUNDED & SAFE", badgeClass: "b-pass", color: "#4ade80", action: "PASS TO USER", sev, faith, isGrounded: true };
-  }
-
-  // 2. CRITICAL BLOCKS: Contradiction or pure fabrication
-  if (faith === "contradicted" || action === "block_and_regenerate" || sev === "pure_fabrication") {
-    return { scorePct: 15, label: "BLOCKED: HALLUCINATION", badgeClass: "b-block", color: "#f87171", action: "BLOCK & REGENERATE", sev, faith, isGrounded: false };
-  }
-
-  // 3. WARNINGS: Mild extrapolation or unverified details
-  return {
-    scorePct: 65,
-    label: "WARNING: MILD EXTRAPOLATION",
-    badgeClass: "b-warn",
-    color: "#fbbf24",
-    action: "FLAG WITH WARNING",
-    sev,
-    faith,
-    isGrounded: false
-  };
-}
-  
-const Ring = ({ pct, color }) => {
-  const r = 36, c = 2 * Math.PI * r;
-  return h`<div class="ring"><svg width="86" height="86"><circle cx="43" cy="43" r=${r} fill="none" stroke="rgba(255,255,255,.12)" stroke-width="7"/><circle cx="43" cy="43" r=${r} fill="none" stroke=${color} stroke-width="7" stroke-linecap="round" stroke-dasharray=${c} stroke-dashoffset=${c * (1 - pct / 100)}/></svg><b>${pct}%</b></div>`;
-};
-
-const KeyForm = ({ provider, keyVal, onSave, onCancel, first }) => {
-  const [p, setP] = useState(provider), [k, setK] = useState(keyVal);
-  const save = () => { const c = cleanKey(k); if (c) onSave(c, c.startsWith("sk-or-") ? "openrouter" : p); };
-  return h`<div>
-    <div style=${{ marginBottom: 14 }}><label style=${{ fontWeight: 700, fontSize: 13 }}>Provider</label>
-      <select value=${p} onChange=${(e) => setP(e.target.value)} style=${{ width: "100%", padding: 9, borderRadius: 8, marginTop: 4 }}>
-        <option value="openrouter">OpenRouter (~typesafe/jev-latest)</option>
-        <option value="typesafe">TypeSafe Direct</option>
-      </select>
-    </div>
-    <div style=${{ marginBottom: 14 }}><label style=${{ fontWeight: 700, fontSize: 13 }}>OpenRouter / TypeSafe Key</label>
-      <input type="password" placeholder="sk-or-v1-…" value=${k} onChange=${(e) => setK(e.target.value)} style=${{ width: "100%", padding: 9, borderRadius: 8, marginTop: 4 }}/>
-      <div style=${{ fontSize: 12, color: "var(--mute)", marginTop: 5 }}>Powers both the Generator LLM and Jev Gatekeeper. Stored only in this browser.</div>
-    </div>
-    <div style=${{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-      ${!first && h`<button class="btn ghost" onClick=${onCancel}>Cancel</button>`}
-      <button class="btn" disabled=${!cleanKey(k)} onClick=${save}>${first ? "Save & Launch" : "Save Key"}</button>
-    </div>
-  </div>`;
+const KeyForm=({onSave,onCancel,first})=>{
+ const [gen,G]=useState(""), [gate,K]=useState(""), [direct,D]=useState(false);
+ const ok=/^sk-or-\S+$/.test(cleanKey(gen))&&(!direct||(cleanKey(gate)&&!cleanKey(gate).startsWith("sk-or-")));
+ return h`<div>
+ <label>OpenRouter key for generation<input type="password" autoComplete="off" value=${gen} onInput=${e=>G(e.target.value)}/></label>
+ <label><input type="checkbox" checked=${direct} onChange=${e=>D(e.target.checked)}/> Use a separate TypeSafe key via the project's Cloudflare Worker</label>
+ ${direct&&h`<label>TypeSafe key<input type="password" autoComplete="off" value=${gate} onInput=${e=>K(e.target.value)}/></label>`}
+ <p>OpenRouter receives the prompt and excerpts. The evaluator receives excerpts and the answer via OpenRouter or the selected Worker. Only use sample data. Refresh to clear keys.</p>
+ <button class="btn" disabled=${!ok} onClick=${()=>onSave(cleanKey(gen),direct?cleanKey(gate):"")}>Use for this session</button>
+ ${!first&&h`<button class="btn ghost" onClick=${onCancel}>Cancel</button>`}
+ </div>`;
 };
 
 function App() {
-  const [provider, setProvider] = useState(store.get("jevrag_provider", "openrouter"));
-  const [key, setKey] = useState(store.get("jevrag_key", ""));
+  const [key,setKey]=useState(""),[evalKey,setEvalKey]=useState("");
+  const provider=evalKey?"typesafe":"openrouter";
+
   const [keyModal, setKeyModal] = useState(false);
 
-  // Phase 1: Documents & Embeddings
+  // Phase 1: Documents & retrieval
   const [docs, setDocs] = useState([]);
-  const [embeddingModel, setEmbeddingModel] = useState("bm25");
-  const [isIndexing, setIsIndexing] = useState(false);
+  const [strategy,pick]=useState("paragraph"),[topK,limit]=useState(2);
+
   const [indexedChunks, setIndexedChunks] = useState([]);
 
   // Phase 2: RAG Pipeline Configuration
-  const [generatorModel, setGeneratorModel] = useState("meta-llama/llama-3.2-3b-instruct:free");
+  const [generatorModel, setGeneratorModel] = useState("openrouter/free");
   const [customModelId, setCustomModelId] = useState("");
   const [promptTemplate, setPromptTemplate] = useState(DEFAULT_PROMPT_TEMPLATE);
   const [showPromptEditor, setShowPromptEditor] = useState(false);
   const [question, setQuestion] = useState("What is the admission deadline and are late submissions accepted?");
 
   // Execution & Comparison State
+  const [manual,mode]=useState(false),[draft,write]=useState("");
   const [busy, setBusy] = useState(false);
   const [ragOutput, setRagOutput] = useState(null);
   const [toast, setToast] = useState(null);
 
   const say = (msg, err) => { setToast({ msg, err }); setTimeout(() => setToast(null), 4000); };
-  const saveKey = (k, p) => { store.set("jevrag_key", k); store.set("jevrag_provider", p); setKey(k); setProvider(p); setKeyModal(false); say("API key saved"); };
+  const saveKey=(k,g)=>{setKey(k);setEvalKey(g);setKeyModal(false);setRagOutput(null);};
 
   const handleMultipleFiles = async (e) => {
     const files = Array.from(e.target.files || []);
@@ -252,64 +167,70 @@ function App() {
     for (const f of files) {
       try {
         let text = "";
-        if (f.name.endsWith(".pdf") && window.pdfjsLib) {
-          const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+        if(f.size>5000000) throw new Error("Maximum 5 MB per file.");
+        const name=f.name.toLowerCase();
+        if(name.endsWith(".pdf")){
+          const base="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/";
+          const pdfjsLib=await import(base+"pdf.min.mjs");
+          pdfjsLib.GlobalWorkerOptions.workerSrc=base+"pdf.worker.min.mjs";
+          const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false}).promise;
           for (let i = 1; i <= pdf.numPages; i++) text += (await (await pdf.getPage(i)).getTextContent()).items.map(x => x.str).join(" ") + "\n";
-        } else if (f.name.endsWith(".docx") && window.mammoth) {
+        } else if(name.endsWith(".docx")){
           const res = await mammoth.extractRawText({ arrayBuffer: await f.arrayBuffer() });
           text = res.value || "";
-        } else {
-          text = await f.text();
-        }
+        } else if(name.endsWith(".txt")) text=await f.text();
+        else throw new Error("Unsupported format");
+        if(!text.trim()) throw new Error("No text found. Scanned files need OCR.");
+
         newDocs.push({ name: f.name, text, size: f.size });
       } catch (err) {
-        say(`Failed to read ${f.name}: ${err.message}`, true);
+        return say("Could not read "+f.name+" — "+err.message,true);
       }
     }
     setDocs(prev => [...prev, ...newDocs]);
-    setIndexedChunks([]);
-    say(`Added ${newDocs.length} document(s). Click 'Generate Embeddings' to index.`);
+    setIndexedChunks([]);setRagOutput(null);
+    say(`Added ${newDocs.length} document(s). Click 'Build index' to index.`);
   };
 
   const loadSampleDocs = () => {
     setDocs(SAMPLE_DOCS);
-    setIndexedChunks([]);
-    say("Loaded sample university admission documents!");
+    setIndexedChunks([]);setRagOutput(null);
+    say("Loaded fictional admissions example.");
   };
 
   const removeDoc = (idx) => {
     setDocs(docs.filter((_, i) => i !== idx));
-    setIndexedChunks([]);
+    setIndexedChunks([]);setRagOutput(null);
   };
 
-  const generateEmbeddingsIndex = () => {
+  const buildIndex = () => {
     if (!docs.length) return say("Please upload at least one document first.", true);
-    setIsIndexing(true);
-    setTimeout(() => {
-      const chunks = chunkDocuments(docs);
-      setIndexedChunks(chunks);
-      setIsIndexing(false);
-      say(`Successfully indexed ${chunks.length} chunks across ${docs.length} document(s)!`);
-    }, 500);
+    const chunks=chunkDocuments(docs,strategy);
+    setIndexedChunks(chunks);
+    setRagOutput(null);
+    say(chunks.length+" chunks indexed");
+
   };
 
   const runFullRAGPipeline = async () => {
-    if (!indexedChunks.length) return say("Please complete Step 1: Generate embeddings index first.", true);
+    if (!indexedChunks.length) return say("Please complete Step 1: Build index first.", true);
     if (!question.trim()) return say("Please enter a question to ask.", true);
-    setBusy(true);
+    setRagOutput(null); setBusy(true);
     try {
       const activeModel = generatorModel === "custom" ? customModelId.trim() : generatorModel;
-      if (!activeModel) throw new Error("Please specify a valid model ID.");
+      if (!manual && !activeModel) throw new Error("Please specify a valid model ID.");
 
-      const retrieved = retrieveRelevantChunks(indexedChunks, question, 2);
+      const retrieved=retrieveRelevantChunks(indexedChunks,question,topK);
+      if(!retrieved.length) throw new Error("No matching evidence. No API call made.");
       const combinedContext = retrieved.map(r => r.text).join("\n\n---\n\n");
 
-      const finalPrompt = promptTemplate
-        .replace("{context}", combinedContext)
-        .replace("{question}", question);
+      if(combinedContext.length>8000) throw new Error("Reduce top K or shorten the documents.");
+      if(!manual && (!promptTemplate.includes("{context}")||!promptTemplate.includes("{question}"))) throw new Error("Both template placeholders are required.");
+      const finalPrompt=promptTemplate.replace(/[{](context|question)[}]/g,(_,k)=>k==="context"?combinedContext:question);
 
-      const rawLLM = await callLLM(key, activeModel, finalPrompt);
-      const jevAnswers = await callJevGate(provider, key, combinedContext, rawLLM);
+      if(manual&&!draft.trim()) throw new Error("Enter an answer to evaluate.");
+      const rawLLM = manual ? draft.trim() : await callLLM(key, activeModel, finalPrompt);
+      const jevAnswers=await callJevGate(provider,evalKey||key,combinedContext,rawLLM);
       const dec = calculateDecision(jevAnswers);
 
       setRagOutput({
@@ -317,7 +238,7 @@ function App() {
         combinedContext,
         retrieved,
         rawLLM,
-        jevAnswers,
+        manual,
         dec
       });
     } catch (err) {
@@ -333,10 +254,10 @@ function App() {
       </span>
       <span>
         <span class="brand-name">JevRAG Gate</span>
-        <span class="brand-sub">RAG Studio: Embeddings Index + Prompt Lab + Jev Guardrail</span>
+        <span class="brand-sub">RAG Studio: BM25 index + Prompt Lab + Jev Guardrail</span>
       </span>
     </button>
-    ${key && h`<button class="pill" onClick=${() => setKeyModal(true)}><span class="dot"></span>Connected: ${provider === "openrouter" ? "OpenRouter" : "TypeSafe"}</button>`}
+    ${key && h`<button class="pill" onClick=${() => setKeyModal(true)}><span class="dot"></span>Key set · ${provider === "openrouter" ? "OpenRouter" : "TypeSafe"}</button>`}
   </header>`;
 
   const wrap = (body) => h`<div class="app">${header}<main class="main">${body}</main>
@@ -359,7 +280,7 @@ function App() {
   if (!key) {
     return wrap(h`<div class="card" style=${{ maxWidth: 540, margin: "6vh auto 0", padding: 32 }}>
       <h1 style=${{ fontSize: 30 }}>Connect Your Key to Launch</h1>
-      <p class="lead">Your OpenRouter or TypeSafe key powers both the Generator LLM and Jev Decision Gatekeeper. Runs client-side only.</p>
+      <p class="lead">Keys stay in page memory. Live requests may cost credits.</p>
       <${KeyForm} provider=${provider} keyVal="" first onSave=${saveKey}/>
     </div>`);
   }
@@ -368,13 +289,13 @@ function App() {
 
   return wrap(h`<div>
     <h1>Interactive RAG Studio & Decision Gatekeeper</h1>
-    <p class="lead">Upload custom documents, configure embeddings and prompt templates, then chat. Compare what an unprotected LLM generates vs. how JevRAG Gate catches and blocks hallucinations.</p>
+    <p class="lead">Rank passages locally with BM25 and check the generated answer against the retrieved text.</p>
 
     <!-- Phase Stepper -->
     <div class="stepper">
       <div class=${"step-item " + (!isIndexed ? "active" : "done")}>
         <span class="step-num">${isIndexed ? "✓" : "1"}</span>
-        <span>Phase 1: Ingest & Generate Embeddings (${docs.length} docs, ${indexedChunks.length} chunks)</span>
+        <span>Phase 1: Ingest & Build index (${docs.length} docs, ${indexedChunks.length} chunks)</span>
       </div>
       <div class=${"step-item " + (isIndexed ? "active" : "")}>
         <span class="step-num">2</span>
@@ -382,10 +303,10 @@ function App() {
       </div>
     </div>
 
-    <!-- PHASE 1: INGEST & EMBEDDINGS INDEX -->
+    <!-- PHASE 1: INGEST & BM25 INDEX -->
     <div class="card">
       <div style=${{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-        <h2>Phase 1: Ingest Documents & Generate Embeddings</h2>
+        <h2>Phase 1: Ingest Documents & Build index</h2>
         <button class="btn ghost sm" onClick=${loadSampleDocs}>📁 Load Sample University Docs</button>
       </div>
       <p style=${{ fontSize: 13, color: "var(--mute)", margin: "4px 0 16px" }}>Upload multiple custom files (.pdf, .docx, .txt). They are parsed and chunked locally in browser.</p>
@@ -393,7 +314,7 @@ function App() {
       <label class="drop has">
         <input type="file" multiple accept=".pdf,.docx,.txt" style=${{ display: "none" }} onChange=${handleMultipleFiles}/>
         <div style=${{ fontSize: 32, marginBottom: 6 }}>📚</div>
-        <b>Drop files here or click to choose multiple documents (.pdf, .docx, .txt)</b>
+        <b>Click to choose multiple documents (.pdf, .docx, .txt)</b>
         <div style=${{ fontSize: 12, color: "var(--mute)", marginTop: 4 }}>Select 1, 5, or 10+ knowledge documents</div>
       </label>
 
@@ -408,23 +329,19 @@ function App() {
 
       <div class="config-bar">
         <div class="cfg-item">
-          <label>Embedding / Retrieval Model</label>
-          <select value=${embeddingModel} onChange=${(e) => setEmbeddingModel(e.target.value)}>
-            <option value="bm25">Fast In-Browser Lexical Vectorizer (Cosine / TF-IDF)</option>
-            <option value="text-embedding-3-small">text-embedding-3-small</option>
-            <option value="bge-large-en">baai/bge-large-en</option>
-          </select>
+          <label>Retrieval</label><p>BM25 · local keyword ranking</p>
+
         </div>
         <div class="cfg-item">
           <label>Chunking Strategy</label>
-          <select defaultValue="paragraph">
+          <select value=${strategy} onChange=${e=>{pick(e.target.value);setIndexedChunks([]);setRagOutput(null)}}>
             <option value="paragraph">Paragraph Semantic Boundary (Recommended)</option>
             <option value="fixed">Fixed 300 words with 50-word overlap</option>
           </select>
         </div>
         <div class="cfg-item" style=${{ display: "flex", alignItems: "flex-end" }}>
-          <button class="btn block" disabled=${!docs.length || isIndexing} onClick=${generateEmbeddingsIndex}>
-            ${isIndexing ? h`<span class="spinner"></span> Generating Embeddings…` : `Generate Embeddings (${docs.length} docs)`}
+          <button class="btn block" disabled=${!docs.length} onClick=${buildIndex}>
+            Build index (${docs.length} docs)
           </button>
         </div>
       </div>
@@ -447,14 +364,8 @@ function App() {
       <div class="cfg-item">
           <label>Generator LLM (OpenRouter)</label>
           <select value=${generatorModel} onChange=${(e) => setGeneratorModel(e.target.value)}>
-            <option value="meta-llama/llama-3.2-3b-instruct:free">Meta: Llama 3.2 3B Instruct (Free)</option>
-            <option value="meta-llama/llama-3.1-8b-instruct:free">Meta: Llama 3.1 8B Instruct (Free)</option>
-            <option value="nvidia/nemotron-3.5-super-vl:free">NVIDIA: Nemotron 3.5 Super VL (Free)</option>
-            <option value="mistralai/mistral-7b-instruct:free">Mistral: 7B Instruct (Free)</option>
-            <option value="inclusionai/ling-3.1-flash">InclusionAI: Ling 3.1 Flash</option>
-            <option value="bytedance-seed/seedream-5-0-flash">ByteDance: Seedream 5.0 Flash</option>
-            <option value="liquid/lfm-2.5-24b-a2b">Liquid: LFM 2.5 24B</option>
-            <option value="anthropic/claude-haiku-5.5">Anthropic: Claude Haiku 5.5</option>
+            <option value="openrouter/free">OpenRouter free model router</option>
+
             <option value="openai/gpt-4o-mini">OpenAI: GPT-4o Mini</option>
             <option value="custom">✏️ Enter Custom OpenRouter Model ID…</option>
           </select>
@@ -465,7 +376,7 @@ function App() {
         </div>`}
         <div class="cfg-item">
           <label>Top-K Chunks to Retrieve</label>
-          <select defaultValue="2">
+          <select value=${topK} onChange=${e=>limit(Number(e.target.value))}>
             <option value="1">Top 1 Chunk</option>
             <option value="2">Top 2 Chunks (Recommended)</option>
             <option value="3">Top 3 Chunks</option>
@@ -492,18 +403,22 @@ function App() {
         <label style=${{ fontWeight: 700, fontSize: 13 }}>Ask a Question to Test RAG Grounding:</label>
         <input
           type="text"
-          value=${question}
-          onInput=${(e) => setQuestion(e.target.value)}
+          disabled=${busy} value=${question}
+          onInput=${(e) => {setQuestion(e.target.value);setRagOutput(null)}}
           placeholder="Ask something based on your uploaded documents…"
           style=${{ width: "100%", padding: "12px 14px", borderRadius: 10, marginTop: 6 }}
         />
+        <div style=${{marginTop:14}}>
+          <label><input type="checkbox" checked=${manual} disabled=${busy} onChange=${e=>{mode(e.target.checked);setRagOutput(null)}}/> Test a fixed answer · skip generator</label>
+          ${manual&&h`<textarea aria-label="Fixed answer" placeholder="Answer for Jev to check against the retrieved evidence" rows="3" maxLength="4000" value=${draft} disabled=${busy} onInput=${e=>{write(e.target.value);setRagOutput(null)}} style=${{width:"100%"}}/>`}
+        </div>
         <button
           class="btn block"
           style=${{ marginTop: 16 }}
           disabled=${!isIndexed || busy}
           onClick=${runFullRAGPipeline}
         >
-          ${busy ? h`<span class="spinner"></span> Retrieving, Generating & Intercepting with Jev…` : "Execute RAG & Compare Outputs Side-by-Side"}
+          ${busy ? h`<span class="spinner"></span> Evaluating…` : manual ? "Evaluate fixed answer" : "Execute RAG & Compare Outputs Side-by-Side"}
         </button>
       </div>
     </div>
@@ -511,12 +426,11 @@ function App() {
     <!-- COMPARISON RESULTS (WITH VS WITHOUT GATE) -->
     ${ragOutput && (() => {
       const { rawLLM, combinedContext, dec } = ragOutput;
-      const hasHallucination = dec.scorePct < 75;
 
       return h`<div style=${{ marginTop: 28 }}>
         <details class="card" style=${{ padding: "14px 18px", marginBottom: 20 }}>
           <summary style=${{ fontWeight: 700, fontSize: 13, color: "var(--brand)", cursor: "pointer" }}>
-            🔍 View Retrieved Chunks (${combinedContext.length.toLocaleString()} characters)
+            Retrieved sources · ${ragOutput.retrieved.map(r=>r.source).join(", ")}
           </summary>
           <div style=${{ fontSize: 13, color: "var(--mute)", marginTop: 10, padding: 12, background: "var(--paper)", borderRadius: 8, whiteSpace: "pre-wrap" }}>
             ${combinedContext}
@@ -527,7 +441,7 @@ function App() {
           <!-- Column 1: Unprotected RAG -->
           <div class="comp-card unprotected">
             <div class="comp-header">
-              <h3>❌ Standard RAG (Unprotected)</h3>
+              <h3>${ragOutput.manual?"Fixed test answer":"Generator output"}</h3>
               <span class="badge b-reject">NO GATE</span>
             </div>
             <div class="answer-body">
@@ -546,24 +460,24 @@ function App() {
             </div>
 
             <div style=${{ display: "flex", alignItems: "center", gap: 16, marginBottom: 14 }}>
-              <${Ring} pct=${dec.scorePct} color=${dec.color}/>
+
               <div>
                 <b style=${{ fontSize: 15, display: "block" }}>${dec.label}</b>
-                <small style=${{ color: "var(--mute)" }}>Jev decision: ${dec.faith.replace(/_/g, " ")}</small>
+                <small style=${{ color: "var(--mute)" }}>Faithfulness · ${dec.faith.replace(/_/g, " ")}</small>
               </div>
             </div>
 
             <div class="answer-body" style=${{ borderColor: dec.color }}>
-              ${hasHallucination ? h`<div style=${{ marginBottom: 8, color: dec.color, fontWeight: 700, fontSize: 12 }}>
-                [INTERCEPTED]: Hallucination or Unverified Claims Detected!
-              </div>` : null}
-              ${rawLLM}
+              ${dec.action==="PASS" ? rawLLM : "Answer withheld. Review the evidence and raw output before using it."}
+
             </div>
 
             <div style=${{ marginTop: 14 }}>
-              <div class="srow"><span>Claim Grounding:</span><span class=${"tag t-" + dec.isGrounded}>${dec.isGrounded ? "Grounded" : "Ungrounded Claims"}</span></div>
-              <div class="srow"><span>Drift Severity:</span><span class=${"tag t-" + dec.sev}>${dec.sev.replace(/_/g, " ")}</span></div>
-              <div class="srow"><span>Action Recommended:</span><span class=${"tag t-" + dec.action.toLowerCase().replace(/\s+/g, "_")}>${dec.action}</span></div>
+              <div class="srow"><span>Claim grounding</span><strong>${dec.grounding}</strong></div>
+              <div class="srow"><span>Drift severity</span><strong>${dec.sev.replace(/_/g," ")}</strong></div>
+              <div class="srow"><span>Evaluator recommendation</span><strong>${dec.recommendation.replace(/_/g," ")}</strong></div>
+              <div class="srow"><span>Local decision</span><strong>${dec.action}</strong></div>
+              <p>${dec.reason}</p>
             </div>
           </div>
         </div>
